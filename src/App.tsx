@@ -367,10 +367,10 @@ export default function App() {
         .select('*')
         .order('date', { ascending: false })
 
-      if (error) {
-        setStatus('Could not load visits from database.')
-        return
-      }
+        if (error) {
+          setStatus(`Could not load visits: ${error.message}`)
+          return
+        }
 
       const mapped: Visit[] = (data ?? []).map(row => ({
         id: row.id,
