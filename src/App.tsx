@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
+import { supabase } from './supabase'
 
 enum Cuisines {
   Filipino = 'Filipino',
@@ -61,7 +62,6 @@ function Icon({ name, className = '', filled = false }: { name: IconName; classN
   )
 }
 
-const storageKey = 'table-talk-visits-v2'
 const cuisineOptions = Object.values(Cuisines)
 const dayKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 const fromDay = (key: string) => new Date(`${key}T12:00:00`)
@@ -80,18 +80,19 @@ function RatingForm({
   initial: Visit
   names: Restaurant[]
   onClose: () => void
-  onSave: (visit: Visit) => void
+  onSave: (visit: Visit) => Promise<void>
 }) {
   const ref = useRef<HTMLDialogElement>(null)
   const [draft, setDraft] = useState(initial)
   const [error, setError] = useState('')
   const [loadingPhoto, setLoadingPhoto] = useState(false)
+  const [saving, setSaving] = useState(false)
 
   useEffect(() => {
     ref.current?.showModal()
   }, [])
 
-  function submit(event: FormEvent) {
+  async function submit(event: FormEvent) {
     event.preventDefault()
     const trimmedName = draft.restaurant.name.trim()
     if (!trimmedName) {
@@ -99,12 +100,17 @@ function RatingForm({
       ref.current?.querySelector('input')?.focus()
       return
     }
-    if (!loadingPhoto) {
-      onSave({
-        ...draft,
-        restaurant: { ...draft.restaurant, name: trimmedName },
-        note: draft.note.trim(),
-      })
+    if (!loadingPhoto && !saving) {
+      setSaving(true)
+      try {
+        await onSave({
+          ...draft,
+          restaurant: { ...draft.restaurant, name: trimmedName },
+          note: draft.note.trim(),
+        })
+      } finally {
+        setSaving(false)
+      }
     }
   }
 
@@ -285,10 +291,10 @@ function RatingForm({
             {error}
           </p>
         )}
-        <button className={`${primary} disabled:opacity-70`} type="submit" disabled={loadingPhoto}>
-          {loadingPhoto ? 'Preparing photo…' : 'Save visit'}
+        <button className={`${primary} disabled:opacity-70`} type="submit" disabled={loadingPhoto || saving}>
+          {loadingPhoto ? 'Preparing photo…' : saving ? 'Saving…' : 'Save visit'}
         </button>
-        <p className="text-center text-sm text-muted">Saved on this browser only.</p>
+        <p className="text-center text-sm text-muted">Synced across browsers with Supabase.</p>
       </form>
     </dialog>
   )
@@ -301,30 +307,6 @@ function VisitPhoto({ src }: { src: string }) {
   ) : (
     <img className="max-h-64 w-full rounded-xl object-contain" src={src} alt="Photo attached to this visit" onError={() => setFailed(true)} />
   )
-}
-
-function readVisits(): Visit[] {
-  try {
-    const saved = localStorage.getItem(storageKey)
-    if (saved) return JSON.parse(saved)
-    const legacy = JSON.parse(localStorage.getItem('table-talk-ratings-v1') ?? '[]') as {
-      id: number
-      stars: number
-      note: string
-      date: string
-    }[]
-    return legacy
-      .filter(r => restaurants[r.id])
-      .map(r => ({
-        id: `legacy-${r.id}`,
-        restaurant: restaurants[r.id],
-        stars: r.stars,
-        note: r.note,
-        date: dayKey(new Date(r.date)),
-      }))
-  } catch {
-    return []
-  }
 }
 
 const iconButton = 'grid size-11 shrink-0 place-items-center rounded-full border border-line bg-paper hover:bg-[#f2e8dd]'
@@ -364,7 +346,7 @@ function VisitCard({ visit, edit }: { visit: Visit; edit: (visit: Visit) => void
 export default function App() {
   const now = new Date()
   const today = dayKey(now)
-  const [visits, setVisits] = useState(readVisits)
+  const [visits, setVisits] = useState<Visit[]>([])
   const [selected, setSelected] = useState(today)
   const [month, setMonth] = useState(() => new Date(now.getFullYear(), now.getMonth(), 1))
   const [form, setForm] = useState<Visit | null>(null)
@@ -377,6 +359,36 @@ export default function App() {
   const days = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate()
   const cells = Math.ceil((days + offset) / 7) * 7
   const pastSelection = selected <= today
+
+  useEffect(() => {
+    async function loadVisits() {
+      const { data, error } = await supabase
+        .from('visits')
+        .select('*')
+        .order('date', { ascending: false })
+
+      if (error) {
+        setStatus('Could not load visits from database.')
+        return
+      }
+
+      const mapped: Visit[] = (data ?? []).map(row => ({
+        id: row.id,
+        restaurant: {
+          name: row.restaurant_name,
+          cuisine: row.cuisine as Cuisines | '',
+          stars: row.stars,
+        },
+        stars: row.stars,
+        note: row.note,
+        date: row.date,
+        photo: row.photo ?? undefined,
+      }))
+      setVisits(mapped)
+    }
+
+    void loadVisits()
+  }, [])
 
   function selectDate(date: string) {
     setSelected(date)
@@ -410,16 +422,28 @@ export default function App() {
     })
   }
 
-  function save(visit: Visit) {
-    const next = [{ ...visit, id: visit.id || crypto.randomUUID() }, ...visits.filter(v => v.id !== visit.id)]
-    setVisits(next)
-    selectDate(visit.date)
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(next))
-      setStatus(`Visit saved for ${visit.restaurant.name}.`)
-    } catch {
-      setStatus('Visit added for this session, but browser storage is full or unavailable.')
+  async function save(visit: Visit) {
+    const id = visit.id || crypto.randomUUID()
+    const row = {
+      id,
+      restaurant_name: visit.restaurant.name,
+      cuisine: visit.restaurant.cuisine,
+      stars: visit.stars,
+      note: visit.note,
+      date: visit.date,
+      photo: visit.photo ?? null,
     }
+
+    const { error } = await supabase.from('visits').upsert(row)
+    if (error) {
+      setStatus(`Failed to save visit: ${error.message}`)
+      return
+    }
+
+    const savedVisit: Visit = { ...visit, id }
+    setVisits(prev => [savedVisit, ...prev.filter(v => v.id !== id)])
+    selectDate(visit.date)
+    setStatus(`Visit saved for ${visit.restaurant.name}.`)
     close()
   }
 
